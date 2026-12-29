@@ -1,0 +1,1837 @@
+diff --git a/app/src/main/java/io/legado/app/constant/PreferKey.kt b/app/src/main/java/io/legado/app/constant/PreferKey.kt
+index 9a78bf3..12e2552 100644
+--- a/app/src/main/java/io/legado/app/constant/PreferKey.kt
++++ b/app/src/main/java/io/legado/app/constant/PreferKey.kt
+@@ -314,6 +314,7 @@ object PreferKey {
+     const val disableMangaPageAnim = "disableMangaPageAnim"
+     const val paddingDisplayCutouts = "paddingDisplayCutouts"
+     const val autoCheckNewBackup = "autoCheckNewBackup"
++    const val autoBackupIntervalDays = "autoBackupIntervalDays"
+ 
+     const val dThemeName = "durThemeName"
+     const val dNThemeName = "durThemeNameNight"
+diff --git a/app/src/main/java/io/legado/app/data/AppDatabase.kt b/app/src/main/java/io/legado/app/data/AppDatabase.kt
+index 36f8a6b..81bf65e 100644
+--- a/app/src/main/java/io/legado/app/data/AppDatabase.kt
++++ b/app/src/main/java/io/legado/app/data/AppDatabase.kt
+@@ -261,7 +261,7 @@ abstract class AppDatabase : RoomDatabase() {
+                 @Language("sql")
+                 val insertBookGroupLocalSql = """
+                     insert into book_groups(groupId, groupName, 'order', enableRefresh, show) 
+-                    select ${BookGroup.IdLocal}, '本地', -9, 0, 1
++                    select ${BookGroup.IdLocal}, '本地', -9, 1, 1
+                     where not exists (select * from book_groups where groupId = ${BookGroup.IdLocal})
+                 """.trimIndent()
+                 db.execSQL(insertBookGroupLocalSql)
+diff --git a/app/src/main/java/io/legado/app/data/dao/BookDao.kt b/app/src/main/java/io/legado/app/data/dao/BookDao.kt
+index aa18569..4f94bb4 100644
+--- a/app/src/main/java/io/legado/app/data/dao/BookDao.kt
++++ b/app/src/main/java/io/legado/app/data/dao/BookDao.kt
+@@ -84,7 +84,8 @@ interface BookDao {
+     @Query(
+         """
+         SELECT * FROM books
+-        WHERE NOT EXISTS (
++        WHERE type & ${BookType.local} = 0
++        AND NOT EXISTS (
+             SELECT 1 FROM book_groups
+             WHERE (groupId > 0 OR groupId = ${Long.MIN_VALUE})
+             AND (groupId & books.`group`) != 0
+diff --git a/app/src/main/java/io/legado/app/help/LauncherIconHelp.kt b/app/src/main/java/io/legado/app/help/LauncherIconHelp.kt
+index f55c011..150ca8f 100644
+--- a/app/src/main/java/io/legado/app/help/LauncherIconHelp.kt
++++ b/app/src/main/java/io/legado/app/help/LauncherIconHelp.kt
+@@ -1,11 +1,21 @@
+ package io.legado.app.help
+ 
+ import android.content.ComponentName
++import android.content.Context
++import android.content.Intent
+ import android.content.pm.PackageManager
++import android.content.pm.ShortcutInfo
++import android.content.pm.ShortcutManager
++import android.graphics.Bitmap
++import android.graphics.BitmapFactory
++import android.graphics.drawable.Icon
++import android.net.Uri
+ import android.os.Build
+ import io.legado.app.R
+ import io.legado.app.utils.toastOnUi
+ import splitties.init.appCtx
++import java.io.File
++import java.io.FileOutputStream
+ 
+ /**
+  * Created by GKF on 2018/2/27.
+@@ -60,3 +70,59 @@ object LauncherIconHelp {
+         }
+     }
+ }
++
++/**
++ * 用户自主上传的自定义图标。
++ * Android 不允许运行时把任意图片直接写入桌面启动器 Activity 的图标资源，
++ * 因此保存为应用内部图片，供「切换图标」选择、外观预览，并可生成带该图片的桌面快捷方式。
++ */
++object CustomLauncherIcon {
++    const val VALUE = "custom_launcher_icon"
++    private const val FILE_NAME = "custom_launcher_icon.png"
++    private const val SHORTCUT_ID = "custom_launcher_icon_shortcut"
++    private const val TARGET_SIZE = 512
++
++    val file: File get() = File(appCtx.filesDir, FILE_NAME)
++
++    fun loadBitmap(): Bitmap? = runCatching {
++        file.takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) }
++    }.getOrNull()
++
++    fun save(context: Context, uri: Uri): Boolean = runCatching {
++        val source = context.contentResolver.openInputStream(uri)?.use {
++            BitmapFactory.decodeStream(it)
++        } ?: return false
++        val side = minOf(source.width, source.height)
++        val x = (source.width - side) / 2
++        val y = (source.height - side) / 2
++        val cropped = Bitmap.createBitmap(source, x, y, side, side)
++        val scaled = if (side == TARGET_SIZE) cropped else {
++            Bitmap.createScaledBitmap(cropped, TARGET_SIZE, TARGET_SIZE, true)
++        }
++        FileOutputStream(file).use { out ->
++            scaled.compress(Bitmap.CompressFormat.PNG, 100, out)
++        }
++        if (scaled !== cropped && !cropped.isRecycled) cropped.recycle()
++        if (scaled !== source && !source.isRecycled) source.recycle()
++        true
++    }.getOrDefault(false)
++
++    fun requestPinShortcut(context: Context) {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) return
++        val bitmap = loadBitmap() ?: return
++        val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
++            ?: return
++        val manager = context.getSystemService(ShortcutManager::class.java) ?: return
++        if (!manager.isRequestPinShortcutSupported) {
++            context.toastOnUi(R.string.custom_icon_saved)
++            return
++        }
++        val shortcut = ShortcutInfo.Builder(context, SHORTCUT_ID)
++            .setShortLabel(context.getString(R.string.app_name))
++            .setLongLabel(context.getString(R.string.app_name))
++            .setIcon(Icon.createWithBitmap(bitmap))
++            .setIntent(launchIntent)
++            .build()
++        runCatching { manager.requestPinShortcut(shortcut, null) }
++    }
++}
+diff --git a/app/src/main/java/io/legado/app/help/LifecycleHelp.kt b/app/src/main/java/io/legado/app/help/LifecycleHelp.kt
+index 2fcc1db..bcdbd3b 100644
+--- a/app/src/main/java/io/legado/app/help/LifecycleHelp.kt
++++ b/app/src/main/java/io/legado/app/help/LifecycleHelp.kt
+@@ -8,9 +8,7 @@ import androidx.fragment.app.DialogFragment
+ import androidx.fragment.app.Fragment
+ import androidx.fragment.app.FragmentActivity
+ import androidx.fragment.app.FragmentManager
+-import io.legado.app.BuildConfig
+ import io.legado.app.base.BaseService
+-import io.legado.app.service.McpService
+ import io.legado.app.model.ReadingRecordSource
+ import io.legado.app.model.ReadingRecordTracker
+ import io.legado.app.ui.book.manga.ReadMangaActivity
+@@ -32,7 +30,6 @@ object LifecycleHelp : Application.ActivityLifecycleCallbacks {
+     private val activities: MutableList<WeakReference<Activity>> = arrayListOf()
+     private val services: MutableList<WeakReference<BaseService>> = arrayListOf()
+     private var appFinishedListener: (() -> Unit)? = null
+-    private var debugMcpStartedFromUi = false
+     private var startedActivities = 0
+     private val fragmentLifecycleCallbacks = object : FragmentManager.FragmentLifecycleCallbacks() {
+         override fun onFragmentViewCreated(
+@@ -99,11 +96,6 @@ object LifecycleHelp : Application.ActivityLifecycleCallbacks {
+     override fun onActivityResumed(activity: Activity) {
+         LogUtils.d(TAG, "${activity::class.simpleName} onResume")
+         activity.applyAppNavigationBarVisibility()
+-        // Debug 的 MCP 仍在首次交互式启动时自动开启；后台 JobService 冷启不能弹权限框。
+-        if (BuildConfig.DEBUG && !debugMcpStartedFromUi) {
+-            debugMcpStartedFromUi = true
+-            if (!McpService.isRun) McpService.start(activity)
+-        }
+         io.legado.app.help.tasks.ScheduledTasks.onForeground()
+         readingRecordSource(activity)?.let { source ->
+             val bookKey = when (activity) {
+diff --git a/app/src/main/java/io/legado/app/help/config/AppConfig.kt b/app/src/main/java/io/legado/app/help/config/AppConfig.kt
+index 52928e4..e368c9b 100644
+--- a/app/src/main/java/io/legado/app/help/config/AppConfig.kt
++++ b/app/src/main/java/io/legado/app/help/config/AppConfig.kt
+@@ -909,6 +909,10 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
+ 
+     val autoCheckNewBackup get() = appCtx.getPrefBoolean(PreferKey.autoCheckNewBackup, true)
+ 
++    var autoBackupIntervalDays: Int
++        get() = appCtx.getPrefInt(PreferKey.autoBackupIntervalDays, 5).coerceAtLeast(1)
++        set(value) = appCtx.putPrefInt(PreferKey.autoBackupIntervalDays, value.coerceAtLeast(1))
++
+     val defaultHomePage get() = appCtx.getPrefString(PreferKey.defaultHomePage, "home")
+ 
+     val updateToVariant get() = appCtx.getPrefString(PreferKey.updateToVariant, "default_version")
+diff --git a/app/src/main/java/io/legado/app/help/config/TextSelectionActionOrder.kt b/app/src/main/java/io/legado/app/help/config/TextSelectionActionOrder.kt
+index 43de809..34dbbaa 100644
+--- a/app/src/main/java/io/legado/app/help/config/TextSelectionActionOrder.kt
++++ b/app/src/main/java/io/legado/app/help/config/TextSelectionActionOrder.kt
+@@ -17,10 +17,10 @@ enum class TextSelectionBuiltInAction(
+     @StringRes val titleRes: Int,
+     @DrawableRes val iconRes: Int,
+ ) {
+-    REPLACE("replace", R.id.menu_replace, R.string.replace, R.drawable.ic_text_selection_replace),
+     COPY("copy", R.id.menu_copy, android.R.string.copy, R.drawable.ic_text_selection_copy),
+-    HIGHLIGHT("highlight", R.id.menu_bookmark, R.string.text_highlight, R.drawable.ic_text_selection_highlight),
+-    READ_ALOUD("read_aloud", R.id.menu_aloud, R.string.read_aloud, R.drawable.ic_text_selection_aloud),
++    BOOKMARK_ADD("bookmark_add", R.id.menu_add_bookmark, R.string.bookmark_add, R.drawable.ic_menu_tabler_bookmark_plus),
++    DICTIONARY("dictionary", R.id.menu_dict, R.string.dict, R.drawable.ic_text_selection_dictionary),
++    TRANSLATE("translate", R.id.menu_translate, R.string.read_quick_translate, R.drawable.ic_translate),
+     SEARCH("search", R.id.menu_search_content, R.string.search, R.drawable.ic_search),
+     AI_PURIFY("ai_purify", R.id.menu_ai_purify, R.string.ai_purify, R.drawable.ic_text_selection_ai_purify),
+     SCENE_ILLUSTRATION(
+@@ -31,7 +31,6 @@ enum class TextSelectionBuiltInAction(
+         "character_card", R.id.menu_character_card, R.string.text_selection_generate_character,
+         R.drawable.ic_text_selection_character,
+     ),
+-    DICTIONARY("dictionary", R.id.menu_dict, R.string.dict, R.drawable.ic_text_selection_dictionary),
+     BROWSER("browser", R.id.menu_browser, R.string.browser, R.drawable.ic_web_outline),
+     SHARE("share", R.id.menu_share_str, R.string.share, R.drawable.ic_text_selection_share),
+     EDIT("edit", R.id.menu_edit_content, R.string.edit, R.drawable.ic_text_selection_edit),
+@@ -63,13 +62,15 @@ object TextSelectionActionOrder {
+     )
+ 
+     fun disabledKeys(): Set<String> = appCtx.getPrefString(DISABLED_KEY).orEmpty()
+-        .split(',').filter { it.isNotEmpty() }.toSet()
++        .split(',').filter { it.isNotEmpty() && it !in removedKeys }.toSet()
++
++    private val removedKeys = setOf("replace", "highlight", "read_aloud")
+ 
+     fun load(): List<TextSelectionBuiltInAction> {
+         val keys = appCtx.getPrefString(PREF_KEY).orEmpty().split(',')
++            .filterNot { it in removedKeys }
+         val saved = keys.mapNotNull { key -> TextSelectionBuiltInAction.entries.find { it.key == key } }
+-        // No migration of previously saved orders: new actions simply append after
+-        // the saved ones and users can reorder them in settings.
++        // 保留用户已保存的排序，但移除替换/画线/朗读等已取消动作；新增动作按声明顺序追加。
+         return (saved + TextSelectionBuiltInAction.entries).distinct()
+     }
+ 
+diff --git a/app/src/main/java/io/legado/app/help/storage/Backup.kt b/app/src/main/java/io/legado/app/help/storage/Backup.kt
+index 786ee1a..b13a979 100644
+--- a/app/src/main/java/io/legado/app/help/storage/Backup.kt
++++ b/app/src/main/java/io/legado/app/help/storage/Backup.kt
+@@ -100,7 +100,8 @@ object Backup {
+ 
+     private fun shouldBackup(): Boolean {
+         val lastBackup = LocalConfig.lastBackup
+-        return lastBackup + TimeUnit.DAYS.toMillis(1) < System.currentTimeMillis()
++        val intervalDays = AppConfig.autoBackupIntervalDays
++        return lastBackup + TimeUnit.DAYS.toMillis(intervalDays.toLong()) < System.currentTimeMillis()
+     }
+ 
+     fun autoBack(context: Context) {
+diff --git a/app/src/main/java/io/legado/app/model/localBook/LocalBookFolderSync.kt b/app/src/main/java/io/legado/app/model/localBook/LocalBookFolderSync.kt
+new file mode 100644
+index 0000000..c14d733
+--- /dev/null
++++ b/app/src/main/java/io/legado/app/model/localBook/LocalBookFolderSync.kt
+@@ -0,0 +1,89 @@
++package io.legado.app.model.localBook
++
++import android.net.Uri
++import androidx.core.net.toUri
++import io.legado.app.constant.AppPattern.bookFileRegex
++import io.legado.app.data.appDb
++import io.legado.app.help.config.AppConfig
++import io.legado.app.utils.FileDoc
++import io.legado.app.utils.exists
++import io.legado.app.utils.isUri
++import io.legado.app.utils.list
++import kotlinx.coroutines.Dispatchers.IO
++import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.withContext
++import java.io.File
++
++/**
++ * 本地分组下拉刷新：扫描本地书籍根目录，使书架与系统文件夹保持一致。
++ * 新增文件导入书架，内容变化的文件重新解析目录，已移除的文件从书架移除（不删除原文件）。
++ */
++object LocalBookFolderSync {
++
++    data class SyncResult(
++        val added: Int = 0,
++        val updated: Int = 0,
++        val removed: Int = 0,
++        val message: String? = null,
++    )
++
++    suspend fun sync(): SyncResult = withContext(IO) {
++        val rootStr = AppConfig.defaultBookTreeUri ?: AppConfig.importBookPath
++        if (rootStr.isNullOrBlank()) {
++            return@withContext SyncResult(message = "未设置本地书籍文件夹")
++        }
++        val rootUri = if (rootStr.isUri()) rootStr.toUri() else Uri.fromFile(File(rootStr))
++        val rootDoc = runCatching { FileDoc.fromUri(rootUri, true) }.getOrNull()
++            ?: return@withContext SyncResult(message = "无法访问本地书籍文件夹")
++        val rootKey = rootDoc.toString()
++
++        val found = LinkedHashMap<String, FileDoc>()
++        val queue = ArrayDeque<FileDoc>()
++        queue.add(rootDoc)
++        var scanned = 0
++        while (queue.isNotEmpty() && scanned < 20000) {
++            val dir = queue.removeFirst()
++            scanned++
++            val children = runCatching { dir.list() }.getOrNull() ?: continue
++            children.forEach { child ->
++                when {
++                    child.isDir -> queue.add(child)
++                    child.name.matches(bookFileRegex) -> found[child.toString()] = child
++                }
++            }
++        }
++
++        var added = 0
++        var updated = 0
++        found.forEach { (key, fileDoc) ->
++            runCatching {
++                val existing = appDb.bookDao.getBook(key)
++                if (existing == null) {
++                    LocalBook.importFile(fileDoc.uri)
++                    added++
++                } else {
++                    val lastModified = LocalBook.getLastModified(existing).getOrNull()
++                    if (lastModified != null && fileDoc.lastModified != lastModified) {
++                        LocalBook.importFile(fileDoc.uri)
++                        updated++
++                    }
++                }
++            }
++        }
++
++        var removed = 0
++        appDb.bookDao.flowLocal().first().forEach { book ->
++            if (!book.bookUrl.startsWith(rootKey)) return@forEach
++            val exists = runCatching {
++                FileDoc.fromUri(book.bookUrl.toUri(), false).exists()
++            }.getOrDefault(true)
++            if (!exists) {
++                runCatching {
++                    appDb.bookDao.delete(book)
++                    removed++
++                }
++            }
++        }
++        SyncResult(added, updated, removed)
++    }
++}
+diff --git a/app/src/main/java/io/legado/app/model/remote/WebDavBookTransfer.kt b/app/src/main/java/io/legado/app/model/remote/WebDavBookTransfer.kt
+index 6249601..80021db 100644
+--- a/app/src/main/java/io/legado/app/model/remote/WebDavBookTransfer.kt
++++ b/app/src/main/java/io/legado/app/model/remote/WebDavBookTransfer.kt
+@@ -48,6 +48,7 @@ internal class WebDavBookTransfer(private val manager: RemoteBookWebDav) {
+         check(workDir.mkdirs()) { "无法创建下载暂存目录" }
+         val staged = File(workDir, item.filename)
+         var created: FileDoc? = null
++        var createdByTransfer = false
+         var committed = false
+         var notified = false
+         fun markSaved() {
+@@ -102,8 +103,10 @@ internal class WebDavBookTransfer(private val manager: RemoteBookWebDav) {
+             check(latest.size == after.size && latest.lastModify == after.lastModify && latest.etag == after.etag) {
+                 "确认期间云端文件发生变化，请重试"
+             }
+-            // A new file is always used, including SAF providers without atomic replacement.
+-            created = saveNewFile(staged, item.filename, remoteHash)
++            // 使用云端原文件名保存到本地书籍目录，不追加随机后缀。
++            val savedFile = saveNewFile(staged, item.filename, remoteHash)
++            created = savedFile.first
++            createdByTransfer = savedFile.second
+             val saved = created!!.uri
+             val imported = if (addToShelf && !archive && !saveCopy) {
+                 importVerified(saved, preview!!, location, after.lastModify, replacing, ::markSaved)
+@@ -113,7 +116,7 @@ internal class WebDavBookTransfer(private val manager: RemoteBookWebDav) {
+             if (!saveCopy || linked == null) checkpoint(location, saved, remoteHash, after)
+             Download(saved, imported, savedCopy = saveCopy)
+         } finally {
+-            if (!committed) created?.delete()
++            if (!committed && createdByTransfer) created?.delete()
+             preview?.let { LocalBook.deleteBook(it, false) }
+             staged.delete()
+             workDir.delete()
+@@ -127,6 +130,7 @@ internal class WebDavBookTransfer(private val manager: RemoteBookWebDav) {
+     ): Book? = withContext(Dispatchers.IO) {
+         val preview = LocalBook.inspectFile(file.toUri())
+         var created: FileDoc? = null
++        var createdByTransfer = false
+         var committed = false
+         try {
+             val existing = appDb.bookDao.getBook(preview.name, preview.author)
+@@ -136,12 +140,14 @@ internal class WebDavBookTransfer(private val manager: RemoteBookWebDav) {
+                     WebDavBookChoice.USE_CLOUD -> Unit
+                 }
+             }
+-            created = saveNewFile(file, file.name, hash(file.toUri()))
++            val savedFile = saveNewFile(file, file.name, hash(file.toUri()))
++            created = savedFile.first
++            createdByTransfer = savedFile.second
+             val book = importVerified(created!!.uri, preview, null, 0, existing) { committed = true }
+             committed = true
+             book
+         } finally {
+-            if (!committed) created?.delete()
++            if (!committed && createdByTransfer) created?.delete()
+             LocalBook.deleteBook(preview, false)
+         }
+     }
+@@ -188,29 +194,45 @@ internal class WebDavBookTransfer(private val manager: RemoteBookWebDav) {
+         return book
+     }
+ 
+-    private suspend fun saveNewFile(staged: File, name: String, sha256: String): FileDoc {
++    /**
++     * 直接以云端原文件名保存到本地书籍目录，不追加字母数字后缀。
++     * 返回目标文件以及是否为本次新建（新建失败时才允许删除，避免误删已有文件）。
++     */
++    private suspend fun saveNewFile(staged: File, name: String, sha256: String): Pair<FileDoc, Boolean> {
+         val directory = AppConfig.defaultBookTreeUri ?: throw IOException("请先选择书籍保存位置")
+         val dir = FileDoc.fromUri(directory.toUri(), true)
+-        val extension = name.substringAfterLast('.', "")
+-        val base = name.substringBeforeLast('.', name).take(90)
+-        // Exclusive creation: never open an existing target, even if another transfer races us.
+-        val unique = "$base-${UUID.randomUUID().toString().take(8)}" + if (extension.isEmpty()) "" else ".$extension"
+-        val target = if (dir.isContentScheme) {
+-            FileDoc.fromDocumentFile(dir.asDocumentFile()!!.createFile("application/octet-stream", unique)
+-                ?: throw IOException("无法创建下载文件"))
++        val existing = dir.find(name)
++        val target: FileDoc
++        val createdNow: Boolean
++        if (existing != null && !existing.isDir) {
++            // 同名文件已存在时直接覆盖，保证本地文件名与云端一致
++            target = existing
++            createdNow = false
+         } else {
+-            val target = File(dir.asFile(), unique)
+-            check(target.createNewFile()) { "下载文件已存在，请重试" }
+-            FileDoc.fromFile(target)
++            target = if (dir.isContentScheme) {
++                val documentFile = dir.asDocumentFile()!!.createFile("application/octet-stream", name)
++                    ?: throw IOException("无法创建下载文件")
++                val created = FileDoc.fromDocumentFile(documentFile)
++                if (created.name != name) {
++                    created.delete()
++                    throw IOException("无法创建同名下载文件")
++                }
++                created
++            } else {
++                val file = File(dir.asFile(), name)
++                check(file.createNewFile()) { "无法创建下载文件" }
++                FileDoc.fromFile(file)
++            }
++            createdNow = true
+         }
+         try {
+             staged.inputStream().use { input ->
+                 target.openOutputStream().getOrThrow().use { output -> copy(input, output) {} }
+             }
+             check(hash(target.uri) == sha256) { "本地文件校验失败" }
+-            return target
++            return target to createdNow
+         } catch (error: Throwable) {
+-            target.delete()
++            if (createdNow) target.delete()
+             throw error
+         }
+     }
+diff --git a/app/src/main/java/io/legado/app/ui/book/group/GroupManageDialog.kt b/app/src/main/java/io/legado/app/ui/book/group/GroupManageDialog.kt
+index afc3607..e4e8830 100644
+--- a/app/src/main/java/io/legado/app/ui/book/group/GroupManageDialog.kt
++++ b/app/src/main/java/io/legado/app/ui/book/group/GroupManageDialog.kt
+@@ -146,7 +146,7 @@ class GroupManageDialog : BottomSheetDialogFragment() {
+                         )
+                     },
+                     onDeleteGroup = { group, onFinished ->
+-                        viewModel.delGroup(group, onFinished)
++                        viewModel.hideGroup(group, onFinished)
+                     },
+                     onGroupLimitReached = {
+                         toastOnUi(getString(R.string.book_group_full))
+@@ -415,7 +415,6 @@ private fun ColumnScope.GroupEditorContent(
+     var nameError by rememberSaveable(editorKey) { mutableStateOf(false) }
+     var confirmingDelete by rememberSaveable(editorKey) { mutableStateOf(false) }
+     val builtInGroup = group?.isBuiltIn() == true
+-    val deleteTarget = group?.takeIf { it.canDelete() && onDelete != null }
+     NgLongDrawerHeader(
+         title = stringResource(
+             if (group == null) R.string.group_create else R.string.group_edit
+@@ -480,9 +479,9 @@ private fun ColumnScope.GroupEditorContent(
+         }
+     }
+     Spacer(Modifier.height(10.dp))
+-    if (confirmingDelete && deleteTarget != null) {
++    if (confirmingDelete && group != null) {
+         Text(
+-            text = stringResource(R.string.sure_del_any, deleteTarget.groupName),
++            text = stringResource(R.string.sure_del_any, group.groupName),
+             modifier = Modifier
+                 .fillMaxWidth()
+                 .padding(horizontal = 4.dp, vertical = 6.dp),
+@@ -497,22 +496,14 @@ private fun ColumnScope.GroupEditorContent(
+                 modifier = Modifier.weight(1f),
+             )
+             NgFormActionButton(
+-                text = stringResource(R.string.delete),
+-                onClick = { onDelete?.invoke(deleteTarget) },
++                text = stringResource(R.string.group_delete_hide),
++                onClick = { onDelete?.invoke(group) },
+                 modifier = Modifier.weight(1f),
+                 variant = NgButtonVariant.DANGER,
+             )
+         }
+     } else {
+         NgFormActionRow {
+-            if (deleteTarget != null) {
+-                NgFormActionButton(
+-                    text = stringResource(R.string.delete),
+-                    onClick = { confirmingDelete = true },
+-                    modifier = Modifier.weight(1f),
+-                    variant = NgButtonVariant.DANGER,
+-                )
+-            }
+             NgFormActionButton(
+                 text = stringResource(R.string.cancel),
+                 onClick = onBack,
+@@ -543,11 +534,27 @@ private fun ColumnScope.GroupEditorContent(
+                 variant = NgButtonVariant.PRIMARY,
+             )
+         }
++        // 编辑分组最底下：删除该分组（从顶部分组栏隐藏，书籍保留）
++        if (group != null && onDelete != null) {
++            Spacer(Modifier.height(8.dp))
++            NgFormActionButton(
++                text = stringResource(R.string.group_delete_hide),
++                onClick = { confirmingDelete = true },
++                modifier = Modifier.fillMaxWidth(),
++                variant = NgButtonVariant.DANGER,
++            )
++            Text(
++                text = stringResource(R.string.group_delete_hide_summary),
++                modifier = Modifier
++                    .fillMaxWidth()
++                    .padding(top = 4.dp),
++                color = Color(NgTheme.colors.onSurfaceVariant),
++                fontSize = 12.sp,
++            )
++        }
+     }
+ }
+ 
+-private fun BookGroup.canDelete(): Boolean = groupId > 0L || groupId == Long.MIN_VALUE
+-
+ private fun BookGroup.isBuiltIn(): Boolean = when (groupId) {
+     BookGroup.IdAll,
+     BookGroup.IdNoGroup,
+diff --git a/app/src/main/java/io/legado/app/ui/book/group/GroupViewModel.kt b/app/src/main/java/io/legado/app/ui/book/group/GroupViewModel.kt
+index 721a791..348724a 100644
+--- a/app/src/main/java/io/legado/app/ui/book/group/GroupViewModel.kt
++++ b/app/src/main/java/io/legado/app/ui/book/group/GroupViewModel.kt
+@@ -48,5 +48,14 @@ class GroupViewModel(application: Application) : BaseViewModel(application) {
+         }
+     }
+ 
++    /** 从顶部分组栏隐藏该分组，不删除分组记录与书籍归属，可在分组管理中重新开启。 */
++    fun hideGroup(bookGroup: BookGroup, finally: () -> Unit) {
++        execute {
++            appDb.bookGroupDao.update(bookGroup.copy(show = false))
++        }.onFinally {
++            finally()
++        }
++    }
++
+ 
+ }
+diff --git a/app/src/main/java/io/legado/app/ui/book/info/BookInfoScreen.kt b/app/src/main/java/io/legado/app/ui/book/info/BookInfoScreen.kt
+index 10acf20..1f4e869 100644
+--- a/app/src/main/java/io/legado/app/ui/book/info/BookInfoScreen.kt
++++ b/app/src/main/java/io/legado/app/ui/book/info/BookInfoScreen.kt
+@@ -1553,7 +1553,7 @@ private fun BookInfoBottomActions(
+             .navigationBarsPadding()
+             .height(58.dp)
+             .padding(horizontal = horizontalPadding, vertical = 8.dp),
+-        horizontalArrangement = Arrangement.spacedBy(8.dp),
++        horizontalArrangement = Arrangement.spacedBy(12.dp),
+         verticalAlignment = Alignment.CenterVertically,
+     ) {
+         NgActionBarButton(
+@@ -1565,15 +1565,6 @@ private fun BookInfoBottomActions(
+             modifier = Modifier.weight(1f),
+             surfaceVariant = secondarySurfaceVariant,
+         )
+-        if (state.showListen) {
+-            NgActionBarButton(
+-                text = stringResource(R.string.book_info_listen),
+-                icon = ImageVector.vectorResource(R.drawable.ic_tts_headphones),
+-                onClick = { onEvent(BookInfoUiEvent.Listen) },
+-                modifier = Modifier.weight(1f),
+-                surfaceVariant = secondarySurfaceVariant,
+-            )
+-        }
+         NgActionBarButton(
+             text = stringResource(
+                 if (state.primaryActionIsPlay) R.string.book_info_play else R.string.reading,
+@@ -1586,7 +1577,7 @@ private fun BookInfoBottomActions(
+                 },
+             ),
+             onClick = { onEvent(BookInfoUiEvent.Read) },
+-            modifier = Modifier.weight(1.18f),
++            modifier = Modifier.weight(1.35f),
+             variant = NgButtonVariant.PRIMARY_LIGHT_CONTENT,
+             surfaceVariant = surfaceVariant,
+         )
+diff --git a/app/src/main/java/io/legado/app/ui/book/read/ReadBookActivity.kt b/app/src/main/java/io/legado/app/ui/book/read/ReadBookActivity.kt
+index 90bf784..5d6e555 100644
+--- a/app/src/main/java/io/legado/app/ui/book/read/ReadBookActivity.kt
++++ b/app/src/main/java/io/legado/app/ui/book/read/ReadBookActivity.kt
+@@ -168,6 +168,7 @@ import io.legado.app.utils.throttle
+ import io.legado.app.utils.toastOnUi
+ import io.legado.app.utils.longSnackbar
+ import io.legado.app.utils.visible
++import java.net.URLEncoder
+ import kotlinx.coroutines.Dispatchers.IO
+ import kotlinx.coroutines.Dispatchers.Main
+ import kotlinx.coroutines.CancellationException
+@@ -742,7 +743,7 @@ class ReadBookActivity : BaseReadBookActivity(),
+                 viewModel.reverseContent(it)
+             }
+ 
+-            R.id.menu_set_charset -> showCharsetConfig()
++            R.id.menu_set_charset -> openTocRules()
+ 
+             R.id.menu_get_progress -> ReadBook.book?.let {
+                 viewModel.syncBookProgress(it) { progress ->
+@@ -1134,7 +1135,7 @@ class ReadBookActivity : BaseReadBookActivity(),
+                 return true
+             }
+ 
+-            R.id.menu_bookmark -> binding.readView.let {
++            R.id.menu_bookmark, R.id.menu_add_bookmark -> binding.readView.let {
+                 val bookmark = it.createBookmark()
+                 if (bookmark == null) {
+                     toastOnUi(R.string.create_bookmark_error)
+@@ -1177,6 +1178,15 @@ class ReadBookActivity : BaseReadBookActivity(),
+                 showDialogFragment(DictDialog(selectedText))
+                 return true
+             }
++
++            R.id.menu_translate -> {
++                val encoded = URLEncoder.encode(selectedText, "UTF-8")
++                val url = "https://cn.bing.com/translator?from=auto&to=zh-Hans&text=$encoded"
++                startActivity<WebViewActivity> {
++                    putExtra("url", url)
++                }
++                return true
++            }
+         }
+         return false
+     }
+diff --git a/app/src/main/java/io/legado/app/ui/book/read/ReadMenu.kt b/app/src/main/java/io/legado/app/ui/book/read/ReadMenu.kt
+index 0dee4a1..e7df8a1 100644
+--- a/app/src/main/java/io/legado/app/ui/book/read/ReadMenu.kt
++++ b/app/src/main/java/io/legado/app/ui/book/read/ReadMenu.kt
+@@ -47,6 +47,7 @@ import io.legado.app.help.config.ReadBottomTool
+ import io.legado.app.help.config.ReadBottomToolbarSettings
+ import io.legado.app.help.config.ReadFloatingTool
+ import io.legado.app.help.config.ReadFloatingToolSettings
++import io.legado.app.help.config.ReadThemeMode
+ import io.legado.app.help.source.getSourceType
+ import io.legado.app.model.ReadBook
+ import io.legado.app.model.analyzeRule.AnalyzeUrl
+@@ -216,6 +217,11 @@ class ReadMenu @JvmOverloads constructor(
+             color = readMenuThemeSnapshot.colors.primary,
+             isDark = readMenuThemeSnapshot.isDark
+         )
++        seekQuickBrightness.applyTint(
++            color = readMenuThemeSnapshot.colors.primary,
++            isDark = readMenuThemeSnapshot.isDark
++        )
++        upQuickActions()
+         tvCustomBtn.setColorFilter(readMenuThemeSnapshot.colors.primary)
+         titleBar.setTextColor(textColor)
+         titleBar.setColorFilter(textColor)
+@@ -452,6 +458,30 @@ class ReadMenu @JvmOverloads constructor(
+         floatingBrightnessAutomatic = brightnessAuto()
+         floatingBrightness = AppConfig.readBrightness
+         setScreenBrightness(AppConfig.readBrightness.toFloat())
++        upQuickBrightnessBar()
++    }
++
++    /** 同步底部快捷栏的文案与状态 */
++    private fun upQuickActions() = binding.run {
++        val chineseOn = AppConfig.chineseConverterType != 0
++        ivQuickChinese.alpha = if (chineseOn) 1f else 0.72f
++        tvQuickChinese.text = context.getString(
++            when (AppConfig.chineseConverterType) {
++                1 -> R.string.read_quick_chinese_simple
++                2 -> R.string.read_quick_chinese_traditional
++                else -> R.string.read_quick_chinese_off
++            }
++        )
++        tvQuickTheme.text = context.getString(
++            if (ReadBookConfig.isNightTheme) R.string.night else R.string.day
++        )
++        upQuickBrightnessBar()
++    }
++
++    private fun upQuickBrightnessBar() = binding.run {
++        val value = AppConfig.readBrightness.coerceIn(0, 255)
++        if (seekQuickBrightness.progress != value) seekQuickBrightness.progress = value
++        tvQuickBrightnessValue.text = value.toString()
+     }
+ 
+     fun upChapterProgressVisibility() {
+@@ -596,6 +626,7 @@ class ReadMenu @JvmOverloads constructor(
+         upFloatingToolSettings()
+         floatingPageAnim = ReadBook.pageAnim()
+         floatingChineseMode = AppConfig.chineseConverterType
++        upQuickActions()
+         upChapterProgressVisibility()
+         refreshBottomToolbar()
+         updateFloatingMenuTopMargin()
+@@ -744,6 +775,53 @@ class ReadMenu @JvmOverloads constructor(
+             }
+             true
+         }
++        //快捷选项 1：繁简三态轮回 关(0) → 简(繁转简 1) → 繁(简转繁 2) → 关(0)
++        llQuickChinese.setOnClickListener {
++            val next = (AppConfig.chineseConverterType + 1) % 3
++            floatingChineseMode = next
++            applyReadChineseConverter(next)
++            upQuickActions()
++        }
++        //快捷选项 2：显示/隐藏亮度滑动条
++        llQuickBrightness.setOnClickListener {
++            val show = llQuickBrightnessBar.isGone
++            llQuickBrightnessBar.isVisible = show
++            if (show) upQuickBrightnessBar()
++        }
++        seekQuickBrightness.setOnSeekBarChangeListener(object : SeekBarChangeListener {
++            override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
++                if (!fromUser) return
++                tvQuickBrightnessValue.text = progress.toString()
++                context.putPrefBoolean("brightnessAuto", false)
++                floatingBrightnessAutomatic = false
++                floatingBrightness = progress
++                setScreenBrightness(progress.toFloat())
++            }
++
++            override fun onStartTrackingTouch(seekBar: SeekBar) {
++                binding.vwMenuBg.setOnClickListener(null)
++            }
++
++            override fun onStopTrackingTouch(seekBar: SeekBar) {
++                binding.vwMenuBg.setOnClickListener { runMenuOut() }
++                AppConfig.readBrightness = seekBar.progress
++                upQuickBrightnessBar()
++            }
++        })
++        //快捷选项 3：切换日夜模式
++        llQuickTheme.setOnClickListener {
++            val next = if (ReadBookConfig.isNightTheme) ReadThemeMode.DAY else ReadThemeMode.NIGHT
++            floatingThemeMode = next
++            if (ReadBookConfig.selectThemeMode(next)) {
++                callBack.onReadThemeChanged()
++            }
++            upQuickActions()
++        }
++        //快捷选项 4：听书
++        llQuickListen.setOnClickListener {
++            runMenuOut { callBack.onClickReadAloud() }
++        }
++
+         //阅读进度
+         seekReadPage.setOnSeekBarChangeListener(object : SeekBarChangeListener {
+ 
+@@ -1059,6 +1137,14 @@ internal fun ViewReadMenuBinding.applyBottomToolForeground(color: Int) {
+             }
+         }
+     }
++    (listOf(llQuickActions, llQuickBrightnessBar) + bottomToolButtons.values).forEach { container ->
++        container.allViews.forEach { view ->
++            when (view) {
++                is ImageView -> view.setColorFilter(color, PorterDuff.Mode.SRC_IN)
++                is TextView -> view.setTextColor(color)
++            }
++        }
++    }
+ }
+ 
+ internal fun ViewReadMenuBinding.applyBottomToolRows(toolRows: List<List<ReadBottomTool>>) {
+diff --git a/app/src/main/java/io/legado/app/ui/book/search/SearchScreen.kt b/app/src/main/java/io/legado/app/ui/book/search/SearchScreen.kt
+index aabaafa..eefe17d 100644
+--- a/app/src/main/java/io/legado/app/ui/book/search/SearchScreen.kt
++++ b/app/src/main/java/io/legado/app/ui/book/search/SearchScreen.kt
+@@ -329,6 +329,12 @@ private fun SearchTopBar(
+             modifier = Modifier.weight(1f)
+         )
+         Spacer(Modifier.width(8.dp))
++        NgSearchBarActionButton(
++            onClick = onClearHistory,
++            contentDescription = stringResource(R.string.ng_clear_search_history_button),
++            icon = painterResource(R.drawable.ic_outline_delete),
++        )
++        Spacer(Modifier.width(8.dp))
+         Box {
+             NgSearchBarActionButton(
+                 onClick = menuState::onAnchorClick,
+diff --git a/app/src/main/java/io/legado/app/ui/config/BackupAutoIntervalSheet.kt b/app/src/main/java/io/legado/app/ui/config/BackupAutoIntervalSheet.kt
+new file mode 100644
+index 0000000..6fb9d77
+--- /dev/null
++++ b/app/src/main/java/io/legado/app/ui/config/BackupAutoIntervalSheet.kt
+@@ -0,0 +1,112 @@
++package io.legado.app.ui.config
++
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.navigationBarsPadding
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.text.KeyboardOptions
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material3.ExperimentalMaterial3Api
++import androidx.compose.material3.ModalBottomSheet
++import androidx.compose.material3.Text
++import androidx.compose.material3.rememberModalBottomSheetState
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.RectangleShape
++import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.text.input.KeyboardType
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
++import io.legado.app.R
++import io.legado.app.ui.design.components.NgSettingsTrailing
++import io.legado.app.ui.design.components.compose.NgBottomDrawerSurface
++import io.legado.app.ui.design.components.compose.NgCompactSettingsDivider
++import io.legado.app.ui.design.components.compose.NgCompactSettingsGroup
++import io.legado.app.ui.design.components.compose.NgCompactSettingsItem
++import io.legado.app.ui.design.components.compose.NgFormField
++import io.legado.app.ui.design.theme.NgTheme
++
++private val AUTO_BACKUP_INTERVAL_OPTIONS = listOf(1, 3, 5, 10, 15, 30)
++
++/** WebDAV 自动备份周期选择：内置 1/3/5/10/15/30 天，并支持自定义天数。 */
++@OptIn(ExperimentalMaterial3Api::class)
++@Composable
++internal fun BackupAutoIntervalSheet(
++    currentDays: Int,
++    onSelected: (Int) -> Unit,
++    onDismiss: () -> Unit,
++) {
++    var customInput by remember { mutableStateOf("") }
++    val customDays = customInput.toIntOrNull()?.takeIf { it > 0 }
++    ModalBottomSheet(
++        onDismissRequest = onDismiss,
++        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
++        containerColor = Color.Transparent,
++        shape = RectangleShape,
++        dragHandle = null,
++    ) {
++        NgBottomDrawerSurface(Modifier.fillMaxWidth()) {
++            Column(
++                Modifier
++                    .fillMaxWidth()
++                    .navigationBarsPadding()
++                    .verticalScroll(rememberScrollState())
++                    .padding(20.dp),
++            ) {
++                Text(
++                    text = stringResource(R.string.auto_backup_interval),
++                    color = Color(NgTheme.colors.onSurface),
++                    fontSize = 22.sp,
++                    modifier = Modifier.padding(bottom = 16.dp),
++                )
++                NgCompactSettingsGroup {
++                    AUTO_BACKUP_INTERVAL_OPTIONS.forEachIndexed { index, days ->
++                        NgCompactSettingsItem(
++                            title = stringResource(R.string.auto_backup_interval_summary, days),
++                            trailing = NgSettingsTrailing.VALUE,
++                            onClick = {
++                                onSelected(days)
++                                onDismiss()
++                            },
++                        )
++                        if (index < AUTO_BACKUP_INTERVAL_OPTIONS.lastIndex) {
++                            NgCompactSettingsDivider()
++                        }
++                    }
++                }
++                NgFormField(
++                    label = stringResource(R.string.auto_backup_interval_custom),
++                    value = customInput,
++                    onValueChange = { customInput = it.filter(Char::isDigit).take(3) },
++                    placeholder = "1 - 365",
++                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                    supportingText = if (customDays == null && customInput.isNotEmpty()) {
++                        "1 - 365"
++                    } else {
++                        null
++                    },
++                    isError = customInput.isNotEmpty() && customDays == null,
++                    modifier = Modifier.padding(top = 16.dp),
++                )
++                if (customDays != null) {
++                    NgCompactSettingsGroup(modifier = Modifier.padding(top = 12.dp)) {
++                        NgCompactSettingsItem(
++                            title = stringResource(R.string.auto_backup_interval_summary, customDays),
++                            trailing = NgSettingsTrailing.VALUE,
++                            onClick = {
++                                onSelected(customDays)
++                                onDismiss()
++                            },
++                        )
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/io/legado/app/ui/config/BackupConfigFragment.kt b/app/src/main/java/io/legado/app/ui/config/BackupConfigFragment.kt
+index faf8069..8115c6f 100644
+--- a/app/src/main/java/io/legado/app/ui/config/BackupConfigFragment.kt
++++ b/app/src/main/java/io/legado/app/ui/config/BackupConfigFragment.kt
+@@ -66,6 +66,7 @@ class BackupConfigFragment : BaseFragment(R.layout.fragment_backup_config),
+     private lateinit var sharedPreferences: SharedPreferences
+     private var inputDialog: ComponentDialog? = null
+     private var activeBusinessDialog by mutableStateOf<BackupConfigBusinessDialog?>(null)
++    private var showAutoBackupIntervalSheet by mutableStateOf(false)
+     private var backupJob: Job? = null
+     private var restoreJob: Job? = null
+ 
+@@ -151,7 +152,18 @@ class BackupConfigFragment : BaseFragment(R.layout.fragment_backup_config),
+                         onAutoCheckNewBackupChange = {
+                             requireContext().putPrefBoolean(PreferKey.autoCheckNewBackup, it)
+                         },
++                        onAutoBackupIntervalClick = { showAutoBackupIntervalSheet = true },
+                     )
++                    if (showAutoBackupIntervalSheet) {
++                        BackupAutoIntervalSheet(
++                            currentDays = AppConfig.autoBackupIntervalDays,
++                            onSelected = { days ->
++                                AppConfig.autoBackupIntervalDays = days
++                                refreshContent()
++                            },
++                            onDismiss = { showAutoBackupIntervalSheet = false },
++                        )
++                    }
+                     BackupConfigBusinessDialogHost(
+                         dialog = activeBusinessDialog,
+                         ignoreTitles = BackupConfig.ignoreTitle.toList(),
+@@ -237,6 +249,7 @@ class BackupConfigFragment : BaseFragment(R.layout.fragment_backup_config),
+             backupPathSummary = getPrefString(PreferKey.backupPath),
+             onlyLatestBackup = AppConfig.onlyLatestBackup,
+             autoCheckNewBackup = AppConfig.autoCheckNewBackup,
++            autoBackupIntervalDays = AppConfig.autoBackupIntervalDays,
+         )
+     }
+ 
+diff --git a/app/src/main/java/io/legado/app/ui/config/BackupConfigScreen.kt b/app/src/main/java/io/legado/app/ui/config/BackupConfigScreen.kt
+index 4f16f5a..7456e20 100644
+--- a/app/src/main/java/io/legado/app/ui/config/BackupConfigScreen.kt
++++ b/app/src/main/java/io/legado/app/ui/config/BackupConfigScreen.kt
+@@ -45,6 +45,7 @@ internal data class BackupConfigScreenState(
+     val backupPathSummary: String? = null,
+     val onlyLatestBackup: Boolean = true,
+     val autoCheckNewBackup: Boolean = true,
++    val autoBackupIntervalDays: Int = 5,
+ )
+ 
+ @Composable
+@@ -68,6 +69,7 @@ internal fun BackupConfigScreen(
+     onImportOldClick: () -> Unit,
+     onOnlyLatestBackupChange: (Boolean) -> Unit,
+     onAutoCheckNewBackupChange: (Boolean) -> Unit,
++    onAutoBackupIntervalClick: () -> Unit,
+ ) {
+     var showModules by rememberSaveable { mutableStateOf(false) }
+     if (showModules) BackupModulesSheet { showModules = false }
+@@ -203,6 +205,16 @@ internal fun BackupConfigScreen(
+                     onCheckedChange = onAutoCheckNewBackupChange,
+                     onClick = { onAutoCheckNewBackupChange(!state.autoCheckNewBackup) },
+                 )
++                NgCompactSettingsDivider()
++                NgCompactSettingsItem(
++                    title = stringResource(R.string.auto_backup_interval),
++                    summary = stringResource(
++                        R.string.auto_backup_interval_summary,
++                        state.autoBackupIntervalDays,
++                    ),
++                    trailing = NgSettingsTrailing.VALUE,
++                    onClick = onAutoBackupIntervalClick,
++                )
+             }
+         }
+     }
+diff --git a/app/src/main/java/io/legado/app/ui/config/LauncherIconSelectionSheet.kt b/app/src/main/java/io/legado/app/ui/config/LauncherIconSelectionSheet.kt
+index c653771..39f78d6 100644
+--- a/app/src/main/java/io/legado/app/ui/config/LauncherIconSelectionSheet.kt
++++ b/app/src/main/java/io/legado/app/ui/config/LauncherIconSelectionSheet.kt
+@@ -1,6 +1,9 @@
+ package io.legado.app.ui.config
+ 
++import androidx.activity.compose.rememberLauncherForActivityResult
++import androidx.activity.result.contract.ActivityResultContracts
+ import androidx.compose.foundation.BorderStroke
++import androidx.compose.foundation.Image
+ import androidx.compose.foundation.clickable
+ import androidx.compose.foundation.layout.Box
+ import androidx.compose.foundation.layout.Column
+@@ -21,30 +24,40 @@ import androidx.compose.material3.ExperimentalMaterial3Api
+ import androidx.compose.material3.Icon
+ import androidx.compose.material3.ModalBottomSheet
+ import androidx.compose.material3.Surface
++import androidx.compose.material3.Text
+ import androidx.compose.material3.rememberModalBottomSheetState
+ import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableIntStateOf
+ import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.ImageBitmap
+ import androidx.compose.ui.graphics.RectangleShape
++import androidx.compose.ui.graphics.asImageBitmap
+ import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.res.colorResource
++import androidx.compose.ui.res.painterResource
+ import androidx.compose.ui.res.stringResource
+ import androidx.compose.ui.semantics.Role
+ import androidx.compose.ui.semantics.role
+ import androidx.compose.ui.semantics.selected
+ import androidx.compose.ui.semantics.semantics
+ import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
+ import io.legado.app.R
++import io.legado.app.help.CustomLauncherIcon
+ import io.legado.app.ui.design.components.compose.NgBottomDrawerSurface
+ import io.legado.app.ui.design.components.compose.NgDrawerContentCardStyle
+ import io.legado.app.ui.design.components.compose.ngContentCardColor
+ import io.legado.app.ui.design.components.compose.NgLauncherIcon
+ import io.legado.app.ui.design.components.compose.NgLongDrawerHeader
+ import io.legado.app.ui.design.theme.NgTheme
++import io.legado.app.utils.toastOnUi
+ 
+-/** 外观设置中的启动图标选择；完整使用 NG Compose 标准抽屉与固定四列网格。 */
++/** 外观设置中的启动图标选择；完整使用 NG Compose 标准抽屉与固定四列网格，支持上传自定义图片。 */
+ @OptIn(ExperimentalMaterial3Api::class)
+ @Composable
+ internal fun LauncherIconSelectionSheet(
+@@ -59,6 +72,23 @@ internal fun LauncherIconSelectionSheet(
+             context.resources.getIdentifier(iconName, "mipmap", context.packageName)
+         }
+     }
++    var customVersion by remember { mutableIntStateOf(0) }
++    val customBitmap = remember(customVersion) {
++        CustomLauncherIcon.loadBitmap()?.asImageBitmap()
++    }
++    val pickImage = rememberLauncherForActivityResult(
++        ActivityResultContracts.GetContent()
++    ) { uri ->
++        if (uri == null) return@rememberLauncherForActivityResult
++        if (CustomLauncherIcon.save(context, uri)) {
++            customVersion++
++            onSelected(CustomLauncherIcon.VALUE)
++            CustomLauncherIcon.requestPinShortcut(context)
++            context.toastOnUi(R.string.custom_icon_saved)
++        } else {
++            context.toastOnUi(R.string.custom_icon_save_failed)
++        }
++    }
+     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+     ModalBottomSheet(
+         onDismissRequest = onDismissRequest,
+@@ -90,6 +120,30 @@ internal fun LauncherIconSelectionSheet(
+                         .fillMaxSize()
+                         .padding(top = 10.dp),
+                 ) {
++                    item(key = "upload") {
++                        LauncherIconOption(
++                            iconRes = R.drawable.ic_image,
++                            label = stringResource(R.string.custom_icon_upload),
++                            index = -1,
++                            selected = false,
++                            onClick = { pickImage.launch("image/*") },
++                        )
++                    }
++                    if (customBitmap != null) {
++                        item(key = CustomLauncherIcon.VALUE) {
++                            LauncherIconOption(
++                                iconRes = 0,
++                                bitmap = customBitmap,
++                                label = stringResource(R.string.custom_icon_label),
++                                index = -1,
++                                selected = currentValue == CustomLauncherIcon.VALUE,
++                                onClick = {
++                                    onSelected(CustomLauncherIcon.VALUE)
++                                    CustomLauncherIcon.requestPinShortcut(context)
++                                },
++                            )
++                        }
++                    }
+                     itemsIndexed(
+                         items = values,
+                         key = { _, value -> value },
+@@ -116,8 +170,10 @@ private fun LauncherIconOption(
+     index: Int,
+     selected: Boolean,
+     onClick: () -> Unit,
++    bitmap: ImageBitmap? = null,
++    label: String? = null,
+ ) {
+-    val description = "${stringResource(R.string.change_icon)} ${index + 1}"
++    val description = label ?: "${stringResource(R.string.change_icon)} ${index + 1}"
+     Box(
+         modifier = Modifier
+             .fillMaxWidth()
+@@ -142,13 +198,42 @@ private fun LauncherIconOption(
+                 ),
+                 shadowElevation = 0.dp,
+             ) {
+-                NgLauncherIcon(
+-                    iconRes = iconRes,
+-                    contentDescription = description,
+-                    modifier = Modifier
+-                        .fillMaxSize()
+-                        .padding(8.dp),
+-                )
++                if (bitmap != null) {
++                    Image(
++                        bitmap = bitmap,
++                        contentDescription = description,
++                        modifier = Modifier
++                            .fillMaxSize()
++                            .padding(8.dp),
++                    )
++                } else if (label != null) {
++                    Column(
++                        modifier = Modifier.fillMaxSize(),
++                        horizontalAlignment = Alignment.CenterHorizontally,
++                        verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
++                    ) {
++                        Icon(
++                            painter = painterResource(iconRes),
++                            contentDescription = description,
++                            tint = Color(NgTheme.colors.primary),
++                            modifier = Modifier.size(26.dp),
++                        )
++                        Text(
++                            text = label,
++                            color = colorResource(R.color.tv_text_summary),
++                            fontSize = 10.sp,
++                            maxLines = 1,
++                        )
++                    }
++                } else {
++                    NgLauncherIcon(
++                        iconRes = iconRes,
++                        contentDescription = description,
++                        modifier = Modifier
++                            .fillMaxSize()
++                            .padding(8.dp),
++                    )
++                }
+             }
+             if (selected) {
+                 Box(
+diff --git a/app/src/main/java/io/legado/app/ui/config/ThemeConfigFragment.kt b/app/src/main/java/io/legado/app/ui/config/ThemeConfigFragment.kt
+index 0d15c29..4b8fef2 100644
+--- a/app/src/main/java/io/legado/app/ui/config/ThemeConfigFragment.kt
++++ b/app/src/main/java/io/legado/app/ui/config/ThemeConfigFragment.kt
+@@ -8,6 +8,8 @@ import android.view.View
+ import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.setValue
++import androidx.compose.ui.graphics.ImageBitmap
++import androidx.compose.ui.graphics.asImageBitmap
+ import androidx.compose.ui.platform.ComposeView
+ import androidx.compose.ui.platform.ViewCompositionStrategy
+ import androidx.lifecycle.lifecycleScope
+@@ -16,6 +18,7 @@ import io.legado.app.base.AppContextWrapper
+ import io.legado.app.base.BaseFragment
+ import io.legado.app.constant.EventBus
+ import io.legado.app.constant.PreferKey
++import io.legado.app.help.CustomLauncherIcon
+ import io.legado.app.help.LauncherIconHelp
+ import io.legado.app.help.config.AppConfig
+ import io.legado.app.help.config.BookshelfFloatingDockConfig
+@@ -298,6 +301,11 @@ class ThemeConfigFragment : BaseFragment(R.layout.fragment_theme_config) {
+             visualSystem = NgVisualSystemStore.current(requireContext()),
+             showLauncherIcon = Build.VERSION.SDK_INT >= 26,
+             launcherIconRes = launcherIconResource(launcherIcon),
++            launcherIconBitmap = if (launcherIcon == CustomLauncherIcon.VALUE) {
++                customLauncherIconBitmap()
++            } else {
++                null
++            },
+             floatingBottomBar = AppConfig.useFloatingBottomBar,
+             floatingBottomBarBottomDistancePx =
+                 FloatingBottomBarConfig.resolveBottomDistancePx(
+@@ -350,6 +358,10 @@ class ThemeConfigFragment : BaseFragment(R.layout.fragment_theme_config) {
+             ?: R.mipmap.ic_launcher
+     }
+ 
++    private fun customLauncherIconBitmap(): ImageBitmap? {
++        return CustomLauncherIcon.loadBitmap()?.asImageBitmap()
++    }
++
+     private fun backgroundSummary(imageKey: String, blurKey: String): String {
+         if (getPrefString(imageKey).isNullOrBlank()) return getString(R.string.ng_theme_background_none)
+         return getString(
+@@ -439,7 +451,14 @@ class ThemeConfigFragment : BaseFragment(R.layout.fragment_theme_config) {
+     private fun selectLauncherIcon(value: String) {
+         putPrefString(PreferKey.launcherIcon, value)
+         LauncherIconHelp.changeIcon(value)
+-        screenState = screenState.copy(launcherIconRes = launcherIconResource(value))
++        screenState = screenState.copy(
++            launcherIconRes = launcherIconResource(value),
++            launcherIconBitmap = if (value == CustomLauncherIcon.VALUE) {
++                customLauncherIconBitmap()
++            } else {
++                null
++            },
++        )
+     }
+ 
+     private fun setFloatingBottomBar(enabled: Boolean) {
+diff --git a/app/src/main/java/io/legado/app/ui/config/ThemeConfigScreen.kt b/app/src/main/java/io/legado/app/ui/config/ThemeConfigScreen.kt
+index 001d89e..34c7c68 100644
+--- a/app/src/main/java/io/legado/app/ui/config/ThemeConfigScreen.kt
++++ b/app/src/main/java/io/legado/app/ui/config/ThemeConfigScreen.kt
+@@ -2,6 +2,7 @@ package io.legado.app.ui.config
+ 
+ import androidx.annotation.DrawableRes
+ import androidx.compose.animation.AnimatedVisibility
++import androidx.compose.foundation.Image
+ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.Box
+ import androidx.compose.foundation.layout.Column
+@@ -29,6 +30,7 @@ import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.draw.clip
+ import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.ImageBitmap
+ import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.res.colorResource
+ import androidx.compose.ui.res.painterResource
+@@ -85,6 +87,7 @@ internal data class ThemeConfigScreenState(
+     val visualSystem: NgVisualSystem = NgVisualSystem.DEFAULT,
+     val showLauncherIcon: Boolean = true,
+     @param:DrawableRes val launcherIconRes: Int = R.mipmap.ic_launcher,
++    val launcherIconBitmap: ImageBitmap? = null,
+     val floatingBottomBar: Boolean = false,
+     val floatingBottomBarBottomDistancePx: Int = 0,
+     val floatingBottomBarTransparency: Int =
+@@ -253,7 +256,11 @@ internal fun ThemeConfigScreen(
+                         trailing = NgSettingsTrailing.CUSTOM,
+                         onClick = onLauncherIconClick,
+                         customTrailing = {
+-                            LauncherIconPreview(state.launcherIconRes, stringResource(R.string.change_icon))
++                            LauncherIconPreview(
++                                state.launcherIconRes,
++                                state.launcherIconBitmap,
++                                stringResource(R.string.change_icon),
++                            )
+                         },
+                     )
+                     NgCompactSettingsDivider()
+@@ -684,13 +691,24 @@ private fun DefaultHomePageSettingItem(
+ @Composable
+ private fun LauncherIconPreview(
+     @DrawableRes iconRes: Int,
++    bitmap: ImageBitmap?,
+     contentDescription: String
+ ) {
+-    NgLauncherIcon(
+-        iconRes = iconRes,
+-        contentDescription = contentDescription,
+-        modifier = Modifier
+-            .size(40.dp)
+-            .clip(RoundedCornerShape(12.dp)),
+-    )
++    if (bitmap != null) {
++        Image(
++            bitmap = bitmap,
++            contentDescription = contentDescription,
++            modifier = Modifier
++                .size(40.dp)
++                .clip(RoundedCornerShape(12.dp)),
++        )
++    } else {
++        NgLauncherIcon(
++            iconRes = iconRes,
++            contentDescription = contentDescription,
++            modifier = Modifier
++                .size(40.dp)
++                .clip(RoundedCornerShape(12.dp)),
++        )
++    }
+ }
+diff --git a/app/src/main/java/io/legado/app/ui/main/MainViewModel.kt b/app/src/main/java/io/legado/app/ui/main/MainViewModel.kt
+index d067a18..18bd3c4 100644
+--- a/app/src/main/java/io/legado/app/ui/main/MainViewModel.kt
++++ b/app/src/main/java/io/legado/app/ui/main/MainViewModel.kt
+@@ -25,12 +25,15 @@ import io.legado.app.help.book.publishOnlineChapters
+ import io.legado.app.help.config.AppConfig
+ import io.legado.app.model.CacheBook
+ import io.legado.app.model.ReadBook
++import io.legado.app.model.localBook.LocalBookFolderSync
+ import io.legado.app.model.webBook.WebBook
+ import io.legado.app.service.CacheBookService
+ import io.legado.app.utils.onEachParallel
+ import io.legado.app.utils.postEvent
+ import io.legado.app.utils.getPrefLong
+ import io.legado.app.utils.putPrefLong
++import io.legado.app.utils.toastOnUi
++import splitties.init.appCtx
+ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CoroutineStart
+ import kotlinx.coroutines.Dispatchers
+@@ -220,6 +223,25 @@ class MainViewModel(application: Application) : BaseViewModel(application) {
+         }
+     }
+ 
++    /** 本地分组下拉刷新：同步书架与系统文件夹中的本地书籍。 */
++    fun syncLocalBooks() {
++        if (tocRefreshing.value == true) return
++        tocRefreshing.postValue(true)
++        execute {
++            val result = LocalBookFolderSync.sync()
++            val summary = buildString {
++                append("本地书籍同步完成")
++                if (result.added > 0) append("，新增 ${result.added} 本")
++                if (result.updated > 0) append("，更新 ${result.updated} 本")
++                if (result.removed > 0) append("，移除 ${result.removed} 本")
++                result.message?.let { append("（$it）") }
++            }
++            appCtx.toastOnUi(summary)
++        }.onFinally {
++            tocRefreshing.postValue(false)
++        }
++    }
++
+     private fun addToWaitUp(
+         books: List<Book>,
+         onlyUpdateRead: Boolean,
+diff --git a/app/src/main/java/io/legado/app/ui/main/bookshelf/BookshelfMenu.kt b/app/src/main/java/io/legado/app/ui/main/bookshelf/BookshelfMenu.kt
+index 1cb708c..7bf8fd6 100644
+--- a/app/src/main/java/io/legado/app/ui/main/bookshelf/BookshelfMenu.kt
++++ b/app/src/main/java/io/legado/app/ui/main/bookshelf/BookshelfMenu.kt
+@@ -93,27 +93,24 @@ internal fun bookshelfMenuItems(
+     }
+     add(
+         NgExpandableActionMenuItem(
+-            itemId = R.id.menu_add_books,
+-            titleRes = R.string.add_books,
+-            iconRes = R.drawable.ic_menu_tabler_book_2,
+-            dividerBefore = includeBrowseHistory || includeAiManagement,
+-            children = listOf(
+-                NgExpandableActionMenuItem(
+-                    R.id.menu_add_local,
+-                    R.string.book_local,
+-                    R.drawable.ic_menu_tabler_folder_open
+-                ),
+-                NgExpandableActionMenuItem(
+-                    R.id.menu_remote,
+-                    R.string.add_remote_book,
+-                    R.drawable.ic_menu_tabler_cloud
+-                ),
+-                NgExpandableActionMenuItem(
+-                    R.id.menu_add_url,
+-                    R.string.add_url,
+-                    R.drawable.ic_menu_tabler_link_plus
+-                )
+-            )
++            R.id.menu_add_local,
++            R.string.book_local,
++            R.drawable.ic_menu_tabler_folder_open,
++            dividerBefore = includeBrowseHistory || includeAiManagement
++        )
++    )
++    add(
++        NgExpandableActionMenuItem(
++            R.id.menu_remote,
++            R.string.add_remote_book,
++            R.drawable.ic_menu_tabler_cloud
++        )
++    )
++    add(
++        NgExpandableActionMenuItem(
++            R.id.menu_add_url,
++            R.string.add_url,
++            R.drawable.ic_menu_tabler_link_plus
+         )
+     )
+     add(
+diff --git a/app/src/main/java/io/legado/app/ui/main/bookshelf/style1/BookshelfGroupGrid.kt b/app/src/main/java/io/legado/app/ui/main/bookshelf/style1/BookshelfGroupGrid.kt
+index 807c67b..eb43abf 100644
+--- a/app/src/main/java/io/legado/app/ui/main/bookshelf/style1/BookshelfGroupGrid.kt
++++ b/app/src/main/java/io/legado/app/ui/main/bookshelf/style1/BookshelfGroupGrid.kt
+@@ -82,7 +82,7 @@ internal fun buildBookshelfGroupFolders(
+         .map { group ->
+             val groupBooks = when (group.groupId) {
+                 BookGroup.IdNoGroup -> books.filter { book ->
+-                    book.group and allCustomGroupMask == 0L
++                    book.group and allCustomGroupMask == 0L && !book.isLocal
+                 }
+                 BookGroup.IdLocal -> books.filter { it.isLocal }
+                 BookGroup.IdAudio -> books.filter { it.isAudio }
+diff --git a/app/src/main/java/io/legado/app/ui/main/bookshelf/style1/books/BooksFragment.kt b/app/src/main/java/io/legado/app/ui/main/bookshelf/style1/books/BooksFragment.kt
+index 0c15764..58a1006 100644
+--- a/app/src/main/java/io/legado/app/ui/main/bookshelf/style1/books/BooksFragment.kt
++++ b/app/src/main/java/io/legado/app/ui/main/bookshelf/style1/books/BooksFragment.kt
+@@ -195,7 +195,7 @@ class BooksFragment() : BaseFragment(0),
+         arguments?.let {
+             groupId = it.getLong("groupId", -1)
+             bookSort = it.getInt("bookSort", 0)
+-            refreshAllowed = it.getBoolean("enableRefresh", true)
++            refreshAllowed = it.getBoolean("enableRefresh", true) || groupId == BookGroup.IdLocal
+             onlyUpdateRead = it.getBoolean("onlyUpdateRead", false)
+         }
+         (view as ComposeView).setContent {
+@@ -223,7 +223,11 @@ class BooksFragment() : BaseFragment(0),
+                     refreshEnabled = refreshAllowed && bookItems.isNotEmpty(),
+                     isRefreshing = isRefreshing,
+                     onRefresh = {
+-                        activityViewModel.upToc(bookItems, onlyUpdateRead)
++                        if (groupId == BookGroup.IdLocal) {
++                            activityViewModel.syncLocalBooks()
++                        } else {
++                            activityViewModel.upToc(bookItems, onlyUpdateRead)
++                        }
+                     },
+                     onOpenBook = ::open,
+                     onOpenBookInfo = ::openBookInfo,
+@@ -249,7 +253,7 @@ class BooksFragment() : BaseFragment(0),
+         }
+         groupId = group.groupId
+         bookSort = sort
+-        refreshAllowed = group.enableRefresh
++        refreshAllowed = group.enableRefresh || groupId == BookGroup.IdLocal
+         onlyUpdateRead = group.onlyUpdateRead
+         if (view != null && sortChanged) {
+             view?.post { upRecyclerData() }
+diff --git a/app/src/main/java/io/legado/app/ui/widget/NgMenuPopup.kt b/app/src/main/java/io/legado/app/ui/widget/NgMenuPopup.kt
+index 45973d0..46a0b37 100644
+--- a/app/src/main/java/io/legado/app/ui/widget/NgMenuPopup.kt
++++ b/app/src/main/java/io/legado/app/ui/widget/NgMenuPopup.kt
+@@ -426,7 +426,8 @@ object NgMenuPopup {
+             R.id.menu_upload,
+             R.id.menu_cover_progress -> R.drawable.ic_menu_tabler_cloud_upload
+             R.id.menu_export_pics_file, R.id.menu_manga_color_filter -> R.drawable.ic_menu_tabler_photo
+-            R.id.menu_export_charset, R.id.menu_set_charset -> R.drawable.ic_menu_tabler_language
++            R.id.menu_export_charset -> R.drawable.ic_menu_tabler_language
++            R.id.menu_set_charset -> R.drawable.ic_menu_tabler_list_details
+             R.id.menu_export_file_name,
+             R.id.menu_export_type,
+             R.id.menu_enable_custom_export -> R.drawable.ic_menu_tabler_adjustments_horizontal
+diff --git a/app/src/main/java/io/legado/app/web/mcp/McpServer.kt b/app/src/main/java/io/legado/app/web/mcp/McpServer.kt
+index 9719234..e8b975d 100644
+--- a/app/src/main/java/io/legado/app/web/mcp/McpServer.kt
++++ b/app/src/main/java/io/legado/app/web/mcp/McpServer.kt
+@@ -87,7 +87,7 @@ object McpServer {
+     private val debugRunLock = ReentrantLock()
+     private val aiChatMessageListType = object : TypeToken<List<AiChatMessageSnapshot>>() {}.type
+ 
+-    fun isEnabled(): Boolean = BuildConfig.DEBUG || appCtx.getPrefBoolean(PreferKey.mcpService, false)
++    fun isEnabled(): Boolean = appCtx.getPrefBoolean(PreferKey.mcpService, false)
+ 
+     fun isInternalEnabled(): Boolean = appCtx.getPrefBoolean(PreferKey.aiInternalMcp, false)
+ 
+diff --git a/app/src/main/res/layout/view_read_menu.xml b/app/src/main/res/layout/view_read_menu.xml
+index 6e2b9cb..584134d 100644
+--- a/app/src/main/res/layout/view_read_menu.xml
++++ b/app/src/main/res/layout/view_read_menu.xml
+@@ -269,6 +269,190 @@
+                 app:layout_constraintEnd_toEndOf="parent"
+                 app:layout_constraintStart_toStartOf="parent"
+                 app:layout_constraintTop_toTopOf="parent">
++
++            <!--底部工具栏上方（滑动横条上面）的四个快捷选项：繁简 / 亮度 / 日夜 / 翻页动画 -->
++            <LinearLayout
++                android:id="@+id/ll_quick_actions"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:layout_marginHorizontal="80dp"
++                android:layout_marginBottom="10dp"
++                android:baselineAligned="false"
++                android:importantForAccessibility="no"
++                android:orientation="horizontal"
++                android:paddingTop="2dp">
++
++                <LinearLayout
++                    android:id="@+id/ll_quick_chinese"
++                    android:layout_width="0dp"
++                    android:layout_height="wrap_content"
++                    android:layout_weight="1"
++                    android:background="?android:attr/selectableItemBackgroundBorderless"
++                    android:clickable="true"
++                    android:contentDescription="@string/read_quick_chinese"
++                    android:focusable="true"
++                    android:gravity="center_horizontal"
++                    android:orientation="vertical"
++                    android:paddingVertical="4dp">
++
++                    <androidx.appcompat.widget.AppCompatImageView
++                        android:id="@+id/iv_quick_chinese"
++                        android:layout_width="20dp"
++                        android:layout_height="20dp"
++                        android:contentDescription="@string/read_quick_chinese"
++                        android:src="@drawable/ic_translate"
++                        app:tint="@color/primaryText" />
++
++                    <TextView
++                        android:id="@+id/tv_quick_chinese"
++                        android:layout_width="wrap_content"
++                        android:layout_height="wrap_content"
++                        android:layout_marginTop="2dp"
++                        android:ellipsize="middle"
++                        android:singleLine="true"
++                        android:text="@string/read_quick_chinese_off"
++                        android:textColor="@color/primaryText"
++                        android:textSize="11sp" />
++                </LinearLayout>
++
++                <LinearLayout
++                    android:id="@+id/ll_quick_brightness"
++                    android:layout_width="0dp"
++                    android:layout_height="wrap_content"
++                    android:layout_weight="1"
++                    android:background="?android:attr/selectableItemBackgroundBorderless"
++                    android:clickable="true"
++                    android:contentDescription="@string/brightness"
++                    android:focusable="true"
++                    android:gravity="center_horizontal"
++                    android:orientation="vertical"
++                    android:paddingVertical="4dp">
++
++                    <androidx.appcompat.widget.AppCompatImageView
++                        android:id="@+id/iv_quick_brightness"
++                        android:layout_width="20dp"
++                        android:layout_height="20dp"
++                        android:contentDescription="@string/brightness"
++                        android:src="@drawable/ic_brightness"
++                        app:tint="@color/primaryText" />
++
++                    <TextView
++                        android:id="@+id/tv_quick_brightness"
++                        android:layout_width="wrap_content"
++                        android:layout_height="wrap_content"
++                        android:layout_marginTop="2dp"
++                        android:ellipsize="middle"
++                        android:singleLine="true"
++                        android:text="@string/brightness"
++                        android:textColor="@color/primaryText"
++                        android:textSize="11sp" />
++                </LinearLayout>
++
++                <LinearLayout
++                    android:id="@+id/ll_quick_theme"
++                    android:layout_width="0dp"
++                    android:layout_height="wrap_content"
++                    android:layout_weight="1"
++                    android:background="?android:attr/selectableItemBackgroundBorderless"
++                    android:clickable="true"
++                    android:contentDescription="@string/read_quick_theme"
++                    android:focusable="true"
++                    android:gravity="center_horizontal"
++                    android:orientation="vertical"
++                    android:paddingVertical="4dp">
++
++                    <androidx.appcompat.widget.AppCompatImageView
++                        android:id="@+id/iv_quick_theme"
++                        android:layout_width="20dp"
++                        android:layout_height="20dp"
++                        android:contentDescription="@string/read_quick_theme"
++                        android:src="@drawable/ic_daytime"
++                        app:tint="@color/primaryText" />
++
++                    <TextView
++                        android:id="@+id/tv_quick_theme"
++                        android:layout_width="wrap_content"
++                        android:layout_height="wrap_content"
++                        android:layout_marginTop="2dp"
++                        android:ellipsize="middle"
++                        android:singleLine="true"
++                        android:text="@string/read_quick_theme"
++                        android:textColor="@color/primaryText"
++                        android:textSize="11sp" />
++                </LinearLayout>
++
++                <!--快捷选项 4：听书-->
++                <LinearLayout
++                    android:id="@+id/ll_quick_listen"
++                    android:layout_width="0dp"
++                    android:layout_height="wrap_content"
++                    android:layout_weight="1"
++                    android:background="?android:attr/selectableItemBackgroundBorderless"
++                    android:clickable="true"
++                    android:contentDescription="@string/book_info_listen"
++                    android:focusable="true"
++                    android:gravity="center_horizontal"
++                    android:orientation="vertical"
++                    android:paddingVertical="4dp">
++
++                    <androidx.appcompat.widget.AppCompatImageView
++                        android:id="@+id/iv_quick_listen"
++                        android:layout_width="20dp"
++                        android:layout_height="20dp"
++                        android:contentDescription="@string/book_info_listen"
++                        android:src="@drawable/ic_tts_headphones"
++                        app:tint="@color/primaryText" />
++
++                    <TextView
++                        android:id="@+id/tv_quick_listen"
++                        android:layout_width="wrap_content"
++                        android:layout_height="wrap_content"
++                        android:layout_marginTop="2dp"
++                        android:ellipsize="middle"
++                        android:singleLine="true"
++                        android:text="@string/book_info_listen"
++                        android:textColor="@color/primaryText"
++                        android:textSize="11sp" />
++                </LinearLayout>
++
++            </LinearLayout>
++
++            <!--亮度滑动条，点击亮度按钮后显示 -->
++            <LinearLayout
++                android:id="@+id/ll_quick_brightness_bar"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:gravity="center_vertical"
++                android:orientation="horizontal"
++                android:paddingLeft="20dp"
++                android:paddingRight="20dp"
++                android:visibility="gone">
++
++                <TextView
++                    android:id="@+id/tv_quick_brightness_label"
++                    android:layout_width="wrap_content"
++                    android:layout_height="wrap_content"
++                    android:layout_marginEnd="8dp"
++                    android:text="@string/brightness"
++                    android:textColor="@color/primaryText"
++                    android:textSize="12sp" />
++
++                <io.legado.app.lib.theme.view.ThemeSeekBar
++                    android:id="@+id/seek_quick_brightness"
++                    android:layout_width="0dp"
++                    android:layout_height="25dp"
++                    android:layout_weight="1"
++                    android:max="255" />
++
++                <TextView
++                    android:id="@+id/tv_quick_brightness_value"
++                    android:layout_width="38dp"
++                    android:layout_height="wrap_content"
++                    android:gravity="end"
++                    android:textColor="@color/primaryText"
++                    android:textSize="12sp" />
++            </LinearLayout>
++
+             <!--章节设置-->
+             <LinearLayout
+                 android:id="@+id/ll_chapter_progress"
+diff --git a/app/src/main/res/menu/book_read.xml b/app/src/main/res/menu/book_read.xml
+index 91ab26d..84e953e 100644
+--- a/app/src/main/res/menu/book_read.xml
++++ b/app/src/main/res/menu/book_read.xml
+@@ -8,8 +8,8 @@
+ 
+         <item
+             android:id="@+id/menu_set_charset"
+-            android:icon="@drawable/ic_translate"
+-            android:title="@string/set_charset"
++            android:icon="@drawable/ic_menu_tabler_list_details"
++            android:title="@string/book_toc_rule"
+             app:showAsAction="always" />
+ 
+     </group>
+diff --git a/app/src/main/res/menu/content_select_action.xml b/app/src/main/res/menu/content_select_action.xml
+index d46c8bf..38e8617 100644
+--- a/app/src/main/res/menu/content_select_action.xml
++++ b/app/src/main/res/menu/content_select_action.xml
+@@ -2,10 +2,17 @@
+ <menu xmlns:android="http://schemas.android.com/apk/res/android"
+     xmlns:app="http://schemas.android.com/apk/res-auto">
+ 
++    <!-- 保留 ID 但设为不可见：取消替换、画线功能，避免历史代码引用失效 -->
+     <item
+         android:id="@+id/menu_replace"
++        android:visible="false"
+         android:title="@string/replace" />
+ 
++    <item
++        android:id="@+id/menu_bookmark"
++        android:visible="false"
++        android:title="@string/text_highlight" />
++
+     <item
+         android:id="@+id/menu_ai_purify"
+         android:title="@string/ai_purify" />
+@@ -15,12 +22,8 @@
+         android:title="@android:string/copy" />
+ 
+     <item
+-        android:id="@+id/menu_bookmark"
+-        android:title="@string/text_highlight" />
+-
+-    <item
+-        android:id="@+id/menu_aloud"
+-        android:title="@string/read_aloud" />
++        android:id="@+id/menu_add_bookmark"
++        android:title="@string/bookmark_add" />
+ 
+     <item
+         android:id="@+id/menu_character_card"
+@@ -34,6 +37,10 @@
+         android:id="@+id/menu_dict"
+         android:title="@string/dict" />
+ 
++    <item
++        android:id="@+id/menu_translate"
++        android:title="@string/read_quick_translate" />
++
+     <item
+         android:id="@+id/menu_search_content"
+         android:title="@string/search"
+diff --git a/app/src/main/res/values-zh/strings.xml b/app/src/main/res/values-zh/strings.xml
+index 8750484..6a206f8 100644
+--- a/app/src/main/res/values-zh/strings.xml
++++ b/app/src/main/res/values-zh/strings.xml
+@@ -1463,6 +1463,18 @@
+     <string name="mouse_wheel_page">鼠标滚轮翻页</string>
+     <string name="click_turn_page">点击翻页</string>
+     <string name="page_anim">翻页动画</string>
++    <string name="read_quick_chinese">繁简</string>
++    <string name="read_quick_chinese_off">关</string>
++    <string name="read_quick_chinese_simple">简</string>
++    <string name="read_quick_chinese_traditional">繁</string>
++    <string name="read_quick_theme">日夜</string>
++    <string name="read_quick_page_anim">翻页</string>
++    <string name="read_quick_translate">翻译</string>
++    <string name="auto_backup_interval">自动备份间隔</string>
++    <string name="auto_backup_interval_summary">每 %1$d 天自动备份一次</string>
++    <string name="auto_backup_interval_custom">自定义天数</string>
++    <string name="group_delete_hide">删除该分组</string>
++    <string name="group_delete_hide_summary">从顶部分组栏隐藏，书籍不会丢失</string>
+     <string name="keep_light">屏幕超时</string>
+     <string name="back">返回</string>
+     <string name="menu">菜单</string>
+@@ -1503,6 +1515,10 @@
+     <string name="import_select_book">导入选择书籍</string>
+     <string name="threads_num_title">更新和搜索线程数（太多会卡顿）</string>
+     <string name="change_icon">切换图标</string>
++    <string name="custom_icon_upload">上传图片</string>
++    <string name="custom_icon_label">自定义</string>
++    <string name="custom_icon_saved">自定义图标已保存</string>
++    <string name="custom_icon_save_failed">自定义图标保存失败</string>
+     <string name="floating_bottom_bar">悬浮底栏</string>
+     <string name="floating_bottom_bar_summary">主界面使用悬浮 Dock</string>
+     <string name="main_bottom_bar_style">主界面底栏样式</string>
+@@ -2653,6 +2669,7 @@
+     <string name="search_scope_no_match">没有匹配的书源</string>
+     <string name="toggle_search_scope">切换</string>
+     <string name="sure_clear_search_history">清空所有搜索历史？</string>
++    <string name="ng_clear_search_history_button">清除记录</string>
+     <string name="webdav_device_name">设备名称</string>
+     <string name="web_service_wake_lock">WebService唤醒锁</string>
+     <string name="web_service_wake_lock_summary">开启web服务的时候启用唤醒锁,有些手机开启唤醒锁会被杀后台</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index c7ae541..615d95d 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -1436,6 +1436,18 @@
+     <string name="mouse_wheel_page">Mouse wheel to turn page</string>
+     <string name="click_turn_page">Tap screen to turn page</string>
+     <string name="page_anim">Flip animation</string>
++    <string name="read_quick_chinese">Trad</string>
++    <string name="read_quick_chinese_off">Off</string>
++    <string name="read_quick_chinese_simple">S</string>
++    <string name="read_quick_chinese_traditional">T</string>
++    <string name="read_quick_theme">Day/Night</string>
++    <string name="read_quick_page_anim">Anim</string>
++    <string name="read_quick_translate">Translate</string>
++    <string name="auto_backup_interval">Auto backup interval</string>
++    <string name="auto_backup_interval_summary">Back up automatically every %1$d days</string>
++    <string name="auto_backup_interval_custom">Custom days</string>
++    <string name="group_delete_hide">Delete group</string>
++    <string name="group_delete_hide_summary">Hide from the top group bar without losing books</string>
+     <string name="disable_manga_page_anim">Disable flip animation</string>
+     <string name="keep_light">Keep screen awake</string>
+     <string name="back">Back</string>
+@@ -1477,6 +1489,10 @@
+     <string name="import_select_book">Import selected book(s)</string>
+     <string name="threads_num_title">Number of concurrent tasks</string>
+     <string name="change_icon">Change icon</string>
++    <string name="custom_icon_upload">Upload image</string>
++    <string name="custom_icon_label">Custom</string>
++    <string name="custom_icon_saved">Custom icon saved</string>
++    <string name="custom_icon_save_failed">Failed to save custom icon</string>
+     <string name="floating_bottom_bar">Floating bottom bar</string>
+     <string name="floating_bottom_bar_summary">Use a floating Dock on the main screen</string>
+     <string name="main_bottom_bar_style">Main bottom bar style</string>
+@@ -2631,6 +2647,7 @@
+     <string name="search_scope_no_match">No matching book sources</string>
+     <string name="toggle_search_scope">Handover</string>
+     <string name="sure_clear_search_history">Clear all search history?</string>
++    <string name="ng_clear_search_history_button">Clear history</string>
+     <string name="webdav_device_name">Device name</string>
+     <string name="web_service_wake_lock">WebService Wake up Lock</string>
+     <string name="web_service_wake_lock_summary">The wake-up lock is enabled when the web service is enabled, and some phones will be killed when the wake-up lock is enabled.</string>
+diff --git a/app/src/test/java/io/legado/app/ui/config/AiAssistantModelSelectionTest.kt b/app/src/test/java/io/legado/app/ui/config/AiAssistantModelSelectionTest.kt
+index 557122a..28caa5c 100644
+--- a/app/src/test/java/io/legado/app/ui/config/AiAssistantModelSelectionTest.kt
++++ b/app/src/test/java/io/legado/app/ui/config/AiAssistantModelSelectionTest.kt
+@@ -98,7 +98,10 @@ class AiAssistantModelSelectionTest {
+         val menu = bookshelfMenuItems(includeBrowseHistory = true, includeAiManagement = false)
+         assertFalse(menu.any { it.itemId == R.id.menu_ai_assistant })
+         assertTrue(menu.any { it.itemId == R.id.menu_read_record })
+-        assertTrue(menu.any { it.itemId == R.id.menu_add_books })
++        assertFalse(menu.any { it.itemId == R.id.menu_add_books })
++        assertTrue(menu.any { it.itemId == R.id.menu_add_local })
++        assertTrue(menu.any { it.itemId == R.id.menu_remote })
++        assertTrue(menu.any { it.itemId == R.id.menu_add_url })
+         assertTrue(bookshelfMenuItems(includeBrowseHistory = true, includeAiManagement = true)
+             .any { it.itemId == R.id.menu_ai_assistant })
+     }
+diff --git a/app/src/test/java/io/legado/app/ui/main/bookshelf/style1/BookshelfGroupFoldersTest.kt b/app/src/test/java/io/legado/app/ui/main/bookshelf/style1/BookshelfGroupFoldersTest.kt
+index edc4a66..cfcce5d 100644
+--- a/app/src/test/java/io/legado/app/ui/main/bookshelf/style1/BookshelfGroupFoldersTest.kt
++++ b/app/src/test/java/io/legado/app/ui/main/bookshelf/style1/BookshelfGroupFoldersTest.kt
+@@ -22,7 +22,7 @@ class BookshelfGroupFoldersTest {
+     }
+ 
+     @Test
+-    fun ungroupedIncludesLocalAndOnlineButExcludesHiddenCustomGroups() {
++    fun ungroupedIncludesOnlineButExcludesLocalAndHiddenCustomGroups() {
+         val ungrouped = BookGroup(groupId = BookGroup.IdNoGroup, bookSort = 3)
+         val hidden = BookGroup(groupId = 1, show = false)
+         val lastBit = BookGroup(groupId = Long.MIN_VALUE, show = false)
+@@ -41,7 +41,7 @@ class BookshelfGroupFoldersTest {
+         )
+ 
+         assertEquals(
+-            listOf("online", "local", "audio", "manga"),
++            listOf("online", "audio", "manga"),
+             folders.single().books.map { it.bookUrl },
+         )
+     }

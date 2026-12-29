@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<io.legado.app.ui.widget.text.TextInputLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/til_name"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:hint="@string/name">
+
+    <io.legado.app.lib.theme.view.ThemeEditText
+        android:id="@+id/et_name"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:textSize="15sp"
+        tools:ignore="SpeakableTextPresentCheck,TouchTargetSizeCheck" />
+</io.legado.app.ui.widget.text.TextInputLayout>

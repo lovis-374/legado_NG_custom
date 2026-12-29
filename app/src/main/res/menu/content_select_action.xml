@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <!-- 保留 ID 但设为不可见：取消替换、画线功能，避免历史代码引用失效 -->
+    <item
+        android:id="@+id/menu_replace"
+        android:visible="false"
+        android:title="@string/replace" />
+
+    <item
+        android:id="@+id/menu_bookmark"
+        android:visible="false"
+        android:title="@string/text_highlight" />
+
+    <item
+        android:id="@+id/menu_ai_purify"
+        android:title="@string/ai_purify" />
+
+    <item
+        android:id="@+id/menu_copy"
+        android:title="@android:string/copy" />
+
+    <item
+        android:id="@+id/menu_add_bookmark"
+        android:title="@string/bookmark_add" />
+
+    <item
+        android:id="@+id/menu_character_card"
+        android:title="@string/text_selection_generate_character" />
+
+    <item
+        android:id="@+id/menu_scene_illustration"
+        android:title="@string/reader_scene_insert_action" />
+
+    <item
+        android:id="@+id/menu_dict"
+        android:title="@string/dict" />
+
+    <item
+        android:id="@+id/menu_translate"
+        android:title="@string/read_quick_translate" />
+
+    <item
+        android:id="@+id/menu_search_content"
+        android:title="@string/search"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/menu_browser"
+        android:title="@string/browser"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/menu_share_str"
+        android:title="@string/share"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/menu_edit_content"
+        android:title="@string/edit"
+        app:showAsAction="never" />
+</menu>
